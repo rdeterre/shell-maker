@@ -131,6 +131,28 @@ or an absolute path like \"/usr/local/bin/curl\"."
 
 (defvar-local shell-maker--busy nil)
 
+(defvar-local shell-maker-pending-input-marker nil
+  "Marker reserving a writable input area at the end of the buffer.
+
+When non-nil, streaming output is inserted at this marker's position
+instead of `point-max', so the reserved region stays at the bottom of
+the buffer.  Typical use: a secondary prompt that lets the user compose
+the next message while the shell is still processing the current one.
+
+Contract for callers:
+- Create the marker with `make-marker' and set its position to the
+  start of the reserved region (i.e. the character that should remain
+  at the bottom after each output chunk is inserted).
+- Set the marker's insertion type to t via `set-marker-insertion-type'
+  so that the marker advances past each inserted chunk, remaining at
+  the start of the reserved region.
+- Set this variable to nil (and call `set-marker' with nil to release
+  it) when the reserved region is no longer needed.
+
+This variable is intentionally public so that packages built on
+shell-maker can manage their own input reservation without patching
+the output pipeline.")
+
 (defvar-local shell-maker--config nil)
 
 (defvar-local shell-maker--file nil)
@@ -1323,7 +1345,12 @@ Use ON-OUTPUT function to monitor output text."
       (if (eobp)
           (progn
             (goto-char (point-max))
-            (shell-maker--output-filter (shell-maker--process) reply))
+            (shell-maker--output-filter (shell-maker--process) reply)
+            ;; When a pending input area is reserved, the filter inserts
+            ;; before the marker rather than at point-max, so restore
+            ;; point to the true end to keep auto-scroll working.
+            (when shell-maker-pending-input-marker
+              (goto-char (point-max))))
         (save-excursion
           (goto-char (point-max))
           (shell-maker--output-filter (shell-maker--process) reply))))
@@ -1397,12 +1424,16 @@ the window snapping back to the bottom while the user is reading."
                        windows)))))
 
 (defmacro shell-maker-with-auto-scroll-edit (&rest body)
-  "Execute BODY, preserving point unless already at end of buffer."
+  "Execute BODY, preserving point unless already at end of buffer.
+
+When `shell-maker-pending-input-marker' is set, BODY is positioned
+before the reserved input area rather than at `point-max', so that
+new content lands above it."
   (save-restriction)
   `(let ((new-location))
      (if (shell-maker--should-auto-scroll-p)
          (progn
-           (goto-char (point-max))
+           (goto-char (shell-maker--output-insert-position))
            (set-marker comint-last-output-start (point))
            ,@body
            (let ((proc (get-buffer-process (current-buffer)))
@@ -1412,7 +1443,7 @@ the window snapping back to the bottom while the user is reading."
              (setq new-location point))
            (goto-char (point-max)))
        (save-excursion
-         (goto-char (point-max))
+         (goto-char (shell-maker--output-insert-position))
          (set-marker comint-last-output-start (point))
          ,@body
          (let ((proc (get-buffer-process (current-buffer)))
@@ -1766,6 +1797,19 @@ or if both command and response are empty."
         (cons (unless (string-empty-p command) command)
               (unless (string-empty-p response) response))))))
 
+(defun shell-maker--output-insert-position ()
+  "Buffer position where the next output chunk should be inserted.
+
+Returns the position of `shell-maker-pending-input-marker' when that
+marker is set, otherwise `point-max'.  All output-pipeline functions
+that insert streaming content should call this instead of using
+`point-max' directly, so that any reserved input area (see
+`shell-maker-pending-input-marker') remains at the bottom of the
+buffer."
+  (or (and shell-maker-pending-input-marker
+           (marker-position shell-maker-pending-input-marker))
+      (point-max)))
+
 (defun shell-maker--output-filter (process string)
   "Copy of `comint-output-filter' but avoids fontifying non-prompt text.
 
@@ -1775,7 +1819,7 @@ Uses PROCESS and STRING same as `comint-output-filter'."
       (let ((inhibit-read-only t))
         (save-restriction
           (widen)
-          (goto-char (point-max))
+          (goto-char (shell-maker--output-insert-position))
           (set-marker comint-last-output-start (point))
           (insert string)
           (set-marker (process-mark process) (point))
